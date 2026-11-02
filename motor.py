@@ -85,6 +85,43 @@ BIG_CMYK_ICC = 200_000     # bundan büyük CMYK renk profilleri (baskı profill
 IS_WIN = sys.platform == "win32"
 
 
+# ---------------------------------------------------------------- ilerleme bildirimi
+#
+# Zotero eklentisi PDFKUCULT_ILERLEME ortam değişkeniyle bir dosya yolu verir; motor tek dosyayı
+# işlerken hangi aşamada olduğunu ve dosyanın kabaca ne kadarının bittiğini oraya yazar. Argüman
+# değil ortam değişkeni: güncellenen eklenti eski motorla da çalışsın (eski motor bunu yok sayar).
+
+ASAMALAR = {  # aşama: dosyanın toplam işindeki kaba payı (yüzde, başlangıç–bitiş)
+    "hazirlik": (0, 2), "bolme": (2, 5), "tarama": (5, 9), "ocr-hazirlik": (9, 14), "ocr": (14, 60),
+    "font": (60, 68), "gorsel": (68, 84), "kayit": (84, 88), "kontrol": (88, 95), "yeniden": (95, 100)}
+
+
+class _Ilerleme:
+    def __init__(self):
+        self.path = os.environ.get("PDFKUCULT_ILERLEME") or None
+        self.last = (None, 0.0)
+
+    def __call__(self, asama, i=0, n=0):
+        if not self.path:
+            return
+        now = time.monotonic()
+        if asama == self.last[0] and now - self.last[1] < 0.3 and i < n:
+            return  # sayfa sayfa yazıp diski yormasın; aşama değişimi ve son adım hemen yazılır
+        self.last = (asama, now)
+        a, b = ASAMALAR[asama]
+        oran = (a + (b - a) * (min(i, n) / n if n else 0)) / 100
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"asama": asama, "i": i, "n": n, "oran": round(oran, 3)}, f)
+            os.replace(tmp, self.path)  # eklenti yarım yazılmış dosya okumasın
+        except OSError:
+            pass
+
+
+ilerleme = _Ilerleme()
+
+
 def _tool_dirs():
     """Yardımcı programların arandığı yerler: paketlenmiş uygulamanın 'bin' klasörü önce."""
     dirs = []
@@ -1412,7 +1449,8 @@ def rasterize_vector_pages(src, dst, threads):
     out = {}
     doc = pdfium.PdfDocument(src)
     try:
-        for i, raw_len, n in cands:
+        for k, (i, raw_len, n) in enumerate(cands):
+            ilerleme("tarama", k, len(cands))
             page = doc[i]
             tp = page.get_textpage()
             chars = len("".join(tp.get_text_bounded().split()))
@@ -1493,7 +1531,8 @@ def add_ocr(src, dst, threads):
         todo = []
         doc = pdfium.PdfDocument(src)
         try:
-            for i in cands:
+            for k, i in enumerate(cands):
+                ilerleme("ocr-hazirlik", k, len(cands))
                 page = doc[i]
                 tp = page.get_textpage()
                 has_text = len(tp.get_text_bounded().strip()) >= 20
@@ -1526,8 +1565,15 @@ def add_ocr(src, dst, threads):
             ok = r.returncode == 0 and os.path.exists(base + ".pdf") and len(text) >= 3
             return i, (base + ".pdf" if ok else None)
 
+        results = []
+        ilerleme("ocr", 0, len(todo))
         with cf.ThreadPoolExecutor(max(1, threads)) as ex:
-            results = [(i, p) for i, p in ex.map(run, todo) if p]
+            for k, fut in enumerate(cf.as_completed([ex.submit(run, i) for i in todo]), 1):
+                ilerleme("ocr", k, len(todo))
+                i, p = fut.result()
+                if p:
+                    results.append((i, p))
+        results.sort()
         if not results:
             return 0
         with pikepdf.open(src) as pdf:
@@ -1582,9 +1628,10 @@ def pick_pages(changes, limit=12):
     return sorted(chosen)
 
 
-def verify(orig, new, changes):
+def verify(orig, new, changes, asama=None):
     """Değişen sayfaları orijinalle karşılaştırır; sorunlu sayfaları [(sayfa, neden)] döner.
-    Yalnızca fontu değişen sayfalar 72 DPI'da neredeyse piksel piksel aynı olmalıdır."""
+    Yalnızca fontu değişen sayfalar 72 DPI'da neredeyse piksel piksel aynı olmalıdır.
+    asama verilirse ilerleme o aşamanın içinde sayfa sayfa bildirilir."""
     import pypdfium2 as pdfium
     bad = []
     pages = pick_pages(changes)
@@ -1592,7 +1639,9 @@ def verify(orig, new, changes):
         return bad
     da, db = pdfium.PdfDocument(orig), pdfium.PdfDocument(new)
     try:
-        for p in pages:
+        for k, p in enumerate(pages):
+            if asama:
+                ilerleme(asama, k, len(pages))
             font_only = all(kind in ("font", "vektör") for _, kind in changes.get(p, []))
             dpi, over = (72, 1) if font_only else (30, 4)
             try:
@@ -1733,8 +1782,9 @@ def drop_big_cmyk_profiles(pdf) -> int:
 
 
 def compress_once(src, dst, P: Preset, threads, exclude=frozenset(), images=True, fonts=True,
-                  keep_hinting=None, vectors=True, orig_size=None):
-    """Bir geçiş: görüntüleri işler, kaydeder. (istatistik, {sayfa: [(objgen, tür)]}) döner."""
+                  keep_hinting=None, vectors=True, orig_size=None, ilerle=False):
+    """Bir geçiş: görüntüleri işler, kaydeder. (istatistik, {sayfa: [(objgen, tür)]}) döner.
+    ilerle: görüntü ve kayıt aşamaları ilerleme dosyasına bildirilir (yalnızca asıl geçişte)."""
     stats, changes = {}, {}
     with pikepdf.open(src) as pdf:
         if is_signed(pdf):
@@ -1745,6 +1795,8 @@ def compress_once(src, dst, P: Preset, threads, exclude=frozenset(), images=True
         with cf.ThreadPoolExecutor(threads) as ex:
             chunk = threads * 2
             for i in range(0, len(items), chunk):
+                if ilerle:
+                    ilerleme("gorsel", i, len(items))
                 batch = []
                 for rec in items[i:i + chunk]:
                     try:
@@ -1765,6 +1817,8 @@ def compress_once(src, dst, P: Preset, threads, exclude=frozenset(), images=True
                     for pg in rec["pages"]:
                         changes.setdefault(pg, []).append((rec["obj"].objgen, r.kind))
                 del batch
+        if ilerle:
+            ilerleme("kayit")
         try:
             if not fonts:
                 raise _Unsafe()
@@ -1828,7 +1882,7 @@ def safe_font_exclusions(src, tmpf, P, threads):
                                   vectors=False)
             if not ch:
                 return excl
-            bad = verify(src, tmpf, ch)
+            bad = verify(src, tmpf, ch, asama="font")
             badf = {og for p, _ in bad for og, k in ch.get(p, []) if k == "font"}
             badf |= font_text_problem(src, tmpf, ch)
             if not badf:
@@ -1888,8 +1942,10 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
         return out
 
     try:
+        ilerleme("hazirlik")
         pikepdf.settings.set_flate_compression_level(6)
-        if P.split_spreads and split:  # okuma kopyası: çift sayfa taramaları ikiye böl
+        if P.split_spreads and split:
+            ilerleme("bolme")  # okuma kopyası: çift sayfa taramaları ikiye böl
             try:
                 out["bolunen"] = split_spreads(work, split_tmp)
             except Exception:
@@ -1897,6 +1953,7 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
             if out["bolunen"]:
                 work = split_tmp
         if P.to_bitonal:  # Aşırı: çizim olarak kaydedilmiş metin sayfaları -> siyah-beyaz tarama
+            ilerleme("tarama")
             try:
                 out["tarama"] = rasterize_vector_pages(work, ras_tmp, threads)
             except Exception:
@@ -1904,6 +1961,7 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
             if out["tarama"]:
                 work = ras_tmp
         if ocr:
+            ilerleme("ocr-hazirlik")
             try:
                 out["ocr"] = add_ocr(work, ocr_tmp, threads)
             except Exception as e:  # OCR olmazsa sıkıştırma yine yapılır
@@ -1912,6 +1970,7 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
                 work = ocr_tmp
         changed = out["ocr"] or out["tarama"] or out["bolunen"]
         base_durum = "tamam" if changed else "zaten-optimum"
+        ilerleme("font")
         try:
             fexcl = safe_font_exclusions(work, dst + ".font.pdf", P, threads)
         except pikepdf.PasswordError:
@@ -1920,15 +1979,18 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
             return finish_with(src, "atlandi", "E-imzalı PDF; imzayı bozmamak için dokunulmadı, orijinal kopyalandı.")
         fonts_on = fexcl is not None
         excl = set(fexcl or ())
-        stats, changes = compress_once(work, tmp, P, threads, frozenset(excl), fonts=fonts_on, orig_size=before)
-        bad = verify(work, tmp, _image_changes(changes))
+        stats, changes = compress_once(work, tmp, P, threads, frozenset(excl), fonts=fonts_on, orig_size=before,
+                                       ilerle=True)
+        bad = verify(work, tmp, _image_changes(changes), asama="kontrol")
         if bad:
+            ilerleme("yeniden")
             # yalnızca sorunlu sayfalardaki görüntüleri olduğu gibi bırakıp tekrar dene
             excl |= {og for p, _ in bad for og, k in changes.get(p, []) if k != "font"}
             note = f"Kalite kontrolü: {bad[0][1]}; o sayfadaki görüntüler değiştirilmedi."
             stats, changes = compress_once(work, tmp, P, threads, frozenset(excl), fonts=fonts_on, orig_size=before)
             bad = verify(work, tmp, _image_changes(changes))
         if bad and P.lossy:
+            ilerleme("yeniden", 1, 2)
             note = f"Kalite kontrolü: {bad[0][1]}; yalnızca kayıpsız sıkıştırma uygulandı."
             stats, changes = compress_once(work, tmp, PRESETS["az"], threads, frozenset(excl), fonts=False,
                                            orig_size=before)
@@ -2066,6 +2128,9 @@ def main(argv=None):
         status("S\t")
         return 1
 
+    if total != 1:  # ilerleme dosyası tek dosya içindir: paralel işçiler birbirinin üstüne yazmasın
+        ilerleme.path = None
+        os.environ.pop("PDFKUCULT_ILERLEME", None)
     ncpu = os.cpu_count() or 4
     jobs = a.paralel or max(1, min(total, ncpu // 2, 6))
     threads = max(2, ncpu // jobs)

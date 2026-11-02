@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-SURUM = "1.8.3"   # zotero-eklenti/manifest.json ile aynı olmalı (derleme denetler)
+SURUM = "1.9.0"   # zotero-eklenti/manifest.json ile aynı olmalı (derleme denetler)
 DEPO = "aykutpurde/pdf-kucult"
 API = f"https://api.github.com/repos/{DEPO}/releases/latest"
 ADRES = f"https://github.com/{DEPO}/releases/latest"

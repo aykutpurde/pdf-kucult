@@ -460,18 +460,62 @@ PDFKucult = {
 		pw.show();
 		let detailed = atts.length <= 8;
 		let summaryLine = detailed ? null : new pw.ItemProgress("attachmentPDF", "Başlıyor…");
+		let panel = this.progressPanel(pw);
 		let stats = { done: 0, saved: 0, before: 0, after: 0, failed: 0 };
+		let t0 = Date.now();
 
 		this.enqueue(async () => {
+			// kalan süre tahmini: motorun gerçekten çalıştığı dosyalarda bayt başına süre
+			let sizes = [];
+			for (let att of atts) {
+				let path = await att.getFilePathAsync().catch(() => null);
+				sizes.push(path ? await IOUtils.stat(path).then(s => s.size, () => 0) : 0);
+			}
+			let rest = sizes.reduce((s, n) => s + n, 0);
+			let work = { bytes: 0, ms: 0 };
+			let meta = (fileLeft) => {
+				let now = Date.now() - t0;
+				let parts = [`geçen ${this.duration(now)}`];
+				if (work.bytes) {
+					parts.push(`kalan ~${this.duration((rest + fileLeft) * work.ms / work.bytes, true)}`);
+				}
+				if (stats.saved > 0) {
+					parts.push(`${this.human(stats.saved)} kazanıldı`);
+				}
+				return parts.join(" · ");
+			};
 			try {
-				for (let att of atts) {
+				for (let [k, att] of atts.entries()) {
 					if (this.cancelled) {
 						break;
 					}
 					let title = this.titleOf(att);
 					let line = detailed ? new pw.ItemProgress("attachmentPDF", `${title} — küçültülüyor…`) : null;
 					summaryLine?.setText(`${stats.done + 1}/${atts.length} — ${title}`);
-					let r = await this.compressOne(att, level);
+					let size = sizes[k];
+					rest -= size;
+					let t1 = Date.now();
+					let best = 0;  // motorun bildirdiği oran geri gitmesin (kalite için yeniden deneme vb.)
+					let show = (p) => {
+						best = p ? Math.max(best, p.oran || 0) : 0;
+						panel.update({
+							overall: (k + best) / atts.length,
+							file: p ? best : null,
+							stage: this.stageText(p, Date.now() - t1),
+							meta: meta(size * (1 - best)),
+						});
+					};
+					show(null);
+					let r = await this.compressOne(att, level, show);
+					if (this.cancelled && r.status == "error") {
+						line?.setText(`${title} — durduruldu`);
+						break;
+					}
+					let ms = Date.now() - t1;
+					if (ms > 3000 && size) {
+						work.bytes += size;
+						work.ms += ms;
+					}
 					stats.done++;
 					if (r.status == "ok") {
 						stats.before += r.before;
@@ -489,7 +533,7 @@ PDFKucult = {
 						line?.setText(`${title} — ${r.message}`);
 						line?.setProgress(100);
 					}
-					summaryLine?.setProgress(Math.round(100 * stats.done / atts.length));
+					panel.update({ overall: stats.done / atts.length, file: 1, stage: "", meta: meta(0) });
 				}
 			}
 			finally {
@@ -498,6 +542,7 @@ PDFKucult = {
 					(stats.saved > 0 ? ` — ${this.human(stats.saved)} kazanıldı` : "") +
 					(stats.failed ? `, ${stats.failed} hata` : "") +
 					(this.cancelled ? " (durduruldu)" : "");
+				panel.finish(stats.done / atts.length, `Toplam süre ${this.duration(Date.now() - t0)}`, !this.cancelled);
 				if (summaryLine) {
 					summaryLine.setText(msg);
 					summaryLine.setProgress(100);
@@ -509,6 +554,121 @@ PDFKucult = {
 				this.cancelled = false;
 			}
 		});
+	},
+
+	/** Zotero'nun ilerleme penceresine iki çubuk ekler: bütün iş ve işlenen dosya (aşamasıyla), altında
+	 *  süre/kalan süre ve Durdur düğmesi. Pencere yüklenene kadar güncellemeler yok sayılır. */
+	progressPanel(pw) {
+		// ItemProgress, pencere yüklenince satırını oluşturur: onun belgesine kendi öğelerimizi koyarız
+		let anchor = new pw.ItemProgress(null, "");
+		let ui = null;
+		let H = "http://www.w3.org/1999/xhtml";
+		let build = () => {
+			let hbox = anchor._hbox;
+			if (!hbox) {
+				return null;
+			}
+			let doc = hbox.ownerDocument;
+			let el = (tag, style, parent) => {
+				let e = doc.createElementNS(H, tag);
+				e.setAttribute("style", style);
+				parent?.appendChild(e);
+				return e;
+			};
+			let css = el("style", "");
+			css.textContent = "@keyframes pdfkucult-kayan { from { margin-left: -35%; } to { margin-left: 100%; } }";
+			doc.documentElement.appendChild(css);
+			let text = "font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
+				+ " font-variant-numeric: tabular-nums;";
+			let bar = (h, parent) => {
+				let track = el("div", `height: ${h}px; border-radius: ${h / 2}px; overflow: hidden;`
+					+ " background: color-mix(in srgb, currentColor 15%, transparent);", parent);
+				return el("div", "height: 100%; width: 0; border-radius: inherit;"
+					+ " background: var(--accent-blue, AccentColor); transition: width 0.4s;", track);
+			};
+			let box = el("div", "display: flex; flex-direction: column; gap: 5px; margin: 6px 0 2px;"
+				+ " min-width: 320px; max-width: 380px;");
+			let overall = bar(8, box);
+			let stage = el("div", text + " margin-top: 3px;", box);
+			let file = bar(4, box);
+			let row = el("div", "display: flex; align-items: center; gap: 8px;", box);
+			let meta = el("div", text + " flex: 1; opacity: 0.7;", row);
+			let stop = el("button", "font-size: 11px;", row);
+			stop.textContent = "Durdur";
+			stop.addEventListener("click", () => {
+				stop.disabled = true;
+				stop.textContent = "Durduruluyor…";
+				this.stop();
+			});
+			hbox.hidden = true;
+			hbox.parentNode.appendChild(box);
+			doc.defaultView.sizeToContent();
+			Zotero.ProgressWindowSet.tile(doc.defaultView);
+			return { box, overall, stage, file, meta, stop };
+		};
+		let pct = (x) => `${Math.round(100 * Math.min(1, Math.max(0, x)))}%`;
+		return {
+			update: ({ overall, file, stage, meta }) => {
+				try {
+					ui = ui || build();
+					if (!ui) {
+						return;
+					}
+					if (ui.box.nextSibling) {  // ayrıntılı kipte dosya satırları eklendikçe çubuklar altta kalsın
+						ui.box.parentNode.appendChild(ui.box);
+					}
+					ui.overall.style.width = pct(overall);
+					ui.stage.textContent = stage;
+					// eski motor aşama bildirmez: o zaman kayan çubuk, çalıştığı belli olsun
+					ui.file.style.animation = file == null ? "pdfkucult-kayan 1.4s linear infinite" : "none";
+					ui.file.style.marginLeft = "0";
+					ui.file.style.width = file == null ? "35%" : pct(file);
+					ui.meta.textContent = `${pct(overall)} · ${meta}`;
+				}
+				catch (e) {}  // pencere kapatılmış olabilir
+			},
+			finish: (overall, meta, complete) => {
+				try {
+					ui = ui || build();
+					if (!ui) {
+						return;
+					}
+					ui.overall.style.width = pct(overall);
+					if (complete) {
+						ui.overall.style.background = "var(--accent-green, #39a85b)";
+					}
+					ui.stage.hidden = ui.file.parentNode.hidden = ui.stop.hidden = true;
+					ui.meta.textContent = meta;
+					ui.box.ownerDocument.defaultView.sizeToContent();
+				}
+				catch (e) {}
+			},
+		};
+	},
+
+	STAGES: {
+		hazirlik: "Hazırlanıyor", bolme: "Çift sayfalar ayrılıyor", tarama: "Çizim sayfaları inceleniyor",
+		"ocr-hazirlik": "Metin tanımaya hazırlanıyor", ocr: "Metin tanıma (OCR)", font: "Yazı tipleri küçültülüyor",
+		gorsel: "Görüntüler sıkıştırılıyor", kayit: "Kaydediliyor", kontrol: "Kalite kontrolü",
+		yeniden: "Kalite için yeniden deneniyor",
+	},
+
+	stageText(p, ms) {
+		let name = (p && this.STAGES[p.asama]) || "Küçültülüyor";
+		let count = p && p.n ? ` — ${p.asama == "gorsel" ? "görüntü" : "sayfa"} ${Math.min(p.i + 1, p.n)}/${p.n}` : "";
+		return `${name}${count} · ${this.duration(ms)}`;
+	},
+
+	duration(ms, rough = false) {
+		let s = Math.max(0, Math.round(ms / 1000));
+		if (s < 60) {
+			return rough ? "1 dk" : `${s} sn`;
+		}
+		let m = Math.floor(s / 60), h = Math.floor(m / 60);
+		if (h) {
+			return `${h} sa ${m % 60} dk`;
+		}
+		return rough ? `${m} dk` : `${m} dk ${s % 60} sn`;
 	},
 
 	enqueue(fn) {
@@ -576,7 +736,7 @@ PDFKucult = {
 
 	// ------------------------------------------------------------ tek dosya
 
-	async compressOne(att, level) {
+	async compressOne(att, level, onProgress = null) {
 		let title = this.titleOf(att);
 		try {
 			if (!Zotero.Libraries.get(att.libraryID).filesEditable) {
@@ -604,7 +764,7 @@ PDFKucult = {
 			try {
 				// okuma kopyası çift sayfaları böler: notlu/vurgulu PDF'te sayfa numaraları kaymasın
 				let split = !(att.getAnnotations?.() || []).length;
-				let r = await this.runMotor(level, path, out, split);
+				let r = await this.runMotor(level, path, out, split, onProgress);
 				let ocrPages = r.ocr || 0;
 				let gain = r.once - r.sonra;
 				let worthIt = ocrPages > 0 || gain >= Math.max(10 * 1024, r.once * 0.02);
@@ -702,13 +862,13 @@ PDFKucult = {
 		return null;
 	},
 
-	async exec(args, { track = false } = {}) {
+	async exec(args, { track = false, env = {} } = {}) {
 		const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
 		let eng = await this.engine();
 		let proc = await Subprocess.call({
 			command: eng.command,
 			arguments: [...eng.prefix, ...args],
-			environment: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
+			environment: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", ...env },
 			environmentAppend: true,
 			stderr: "pipe",
 		});
@@ -734,14 +894,32 @@ PDFKucult = {
 		}
 	},
 
-	async runMotor(level, src, out, split = true) {
+	async runMotor(level, src, out, split = true, onProgress = null) {
 		let resultFile = out + ".json";
+		// motor aşamasını buraya yazar (1.9.0'dan eski motorlar yazmaz: o zaman yalnızca geçen süre görünür)
+		let progFile = out + ".ilerleme.json";
 		await IOUtils.remove(resultFile, { ignoreAbsent: true });
+		await IOUtils.remove(progFile, { ignoreAbsent: true });
+		let polling = !!onProgress;
+		let poll = (async () => {
+			let last = null;
+			while (polling) {
+				try {
+					last = JSON.parse(await IOUtils.readUTF8(progFile));
+				}
+				catch (e) {}
+				try {
+					onProgress(last);
+				}
+				catch (e) {}
+				await Zotero.Promise.delay(500);
+			}
+		})();
 		try {
 			let { exitCode, stderr } = await this.exec(
 				["--json", "--sessiz", "--sonuc", resultFile, "-s", level, ...(this.ocrOn() ? [] : ["--ocr-yok"]),
 					...(split ? [] : ["--bolme-yok"]), "-o", out, src],
-				{ track: true });
+				{ track: true, env: { PDFKUCULT_ILERLEME: progFile } });
 			if (this.cancelled) {
 				throw new Error("durduruldu");
 			}
@@ -755,7 +933,10 @@ PDFKucult = {
 			}
 		}
 		finally {
+			polling = false;
+			await poll;
 			await IOUtils.remove(resultFile, { ignoreAbsent: true });
+			await IOUtils.remove(progFile, { ignoreAbsent: true });
 		}
 	},
 

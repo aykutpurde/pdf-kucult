@@ -47,6 +47,7 @@ küçültmeyi bu uygulamanın motoruyla yapar, uygulama yoksa çalışmaz. Sonra
 - **Seçili öğeler:** Öğelere sağ tıklayın › **Akıllı sıkıştır (PDF Küçült)**. Makale öğesi seçerseniz altındaki PDF ekleri işlenir.
 - **Bütün kütüphane:** Tools › PDF Küçült › *Seçili kütüphanedeki tüm PDF'leri akıllı sıkıştır*. Onay ister; en büyük dosyalardan başlar.
 - **Otomatik:** Tools › PDF Küçült › *Yeni eklenen PDF'leri otomatik akıllı sıkıştır*. "Find Available PDF" veya sürükle-bırak ile gelen her PDF eklendikten birkaç saniye sonra küçültülür. Varsayılan olarak **kapalı**; bu menüden açılır.
+- **İlerleme:** Sağ alttaki pencerede iki çubuk görünür: bütün işin ilerlemesi ve işlenen dosyanın aşaması (ör. *Metin tanıma (OCR) — sayfa 34/120*), geçen ve tahmini kalan süre, kazanılan yer. **Durdur** düğmesi işlemi o dosyada keser. (Dosya içi aşamalar uygulamanın 1.9.0 ve sonrası sürümleriyle görünür; daha eski uygulamada kayan bir çubuk ve geçen süre gösterilir.)
 - **KB/sayfa sütunu:** Öğe listesinde sütun başlığına sağ tıklayıp *KB/sayfa*'yı açın. Her PDF'in sayfa başına boyutu görünür; 150 KB'ın üstü ⚠ ile işaretlenir ve incelemeye değer (siyah-beyaz taramada normal 15–100 KB, dijital metinde 5–80 KB). Sütuna tıklayarak en şişkin dosyaları üste sıralayabilirsiniz. Sayfa sayısı Zotero'nun tam metin dizininden okunur; dizinlenmemiş PDF'lerde boş kalır.
 
 **Nasıl çalışır:**
