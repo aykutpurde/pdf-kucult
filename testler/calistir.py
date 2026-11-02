@@ -95,6 +95,20 @@ def main():
         print(f"bölme           {level:9s} {name}: {n} sayfa (beklenen {pages})")
         if n != pages:
             fails.append(f"{name}/{level}: {n} sayfa, beklenen {pages}")
+    # Telefon taraması (CamScanner): dikey sayfadaki yatay çift sayfa bölünür, eski OCR metni yeniden
+    # yapılır (öbür yarının görünmez metni kalmaz). OCR kapalıysa eski metin korunur, bölünmez.
+    # Dijital sayfadaki geniş şekil bölünmez.
+    for name, ocr, pages in (("telefon.pdf", True, 4), ("telefon.pdf", False, 2), ("sekil.pdf", True, 1)):
+        d = os.path.join(out, f"bolme-{'ocr' if ocr else 'ocrsuz'}-{name}")
+        subprocess.run(cmd + ["--sessiz", "-s", "okuma", "-o", d] + ([] if ocr else ["--ocr-yok"])
+                       + [os.path.join(src, name)], capture_output=True, timeout=300)
+        n = len(pdfium.PdfDocument(d)) if os.path.exists(d) else 0
+        eski = "ESKIKATMAN" in text_of(d) if n else False
+        print(f"bölme           okuma     {name} ocr={ocr}: {n} sayfa (beklenen {pages}), eski OCR {'var' if eski else 'yok'}")
+        if n != pages:
+            fails.append(f"{name}/ocr={ocr}: {n} sayfa, beklenen {pages}")
+        elif name == "telefon.pdf" and eski == ocr:
+            fails.append(f"{name}/ocr={ocr}: eski OCR metni {'kaldı' if eski else 'silindi'}")
     for name, level in (("resimli.pdf", "asiri"),):
         d = os.path.join(out, f"{level}-{name}")
         res = d + ".json"

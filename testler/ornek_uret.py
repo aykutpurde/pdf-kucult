@@ -10,6 +10,8 @@
   profil.pdf      küçük resme bağlı 300 KB CMYK renk profili        -> Önerilen: DeviceCMYK
   cift.pdf        fotokopi çift sayfa (gölge, siyah kenar), 2 sayfa  -> Okuma: 4 sayfa, siyah-beyaz
   resimli.pdf     metin + fotoğraflı tarama sayfası                 -> Okuma: noktalı siyah-beyaz
+  telefon.pdf     CamScanner: dikey sayfada yatay çift sayfa, damga, eski OCR -> Okuma: 4 sayfa, yeni OCR
+  sekil.pdf       dijital sayfa: metin + sayfa genişliğinde yatay şekil      -> bölünmez
   baskihedef.pdf  yalnızca baskı hedefi olarak 300 KB CMYK profil  -> Önerilen: profil atılır
   jp2cmyk.pdf     CMYK JPEG 2000 fotoğraf                          -> Önerilen: CMYK->RGB JPEG
 """
@@ -165,6 +167,57 @@ def make_cift(path):
                   ColorSpace=Name.DeviceGray, BitsPerComponent=8, Filter=Name.DCTDecode)
         wpt, hpt = img.width * 72 / 200, img.height * 72 / 200
         page_with_image(pdf, pdf.make_indirect(st), wpt, hpt, (0, 0, wpt, hpt))
+    pdf.save(path)
+
+
+def _spread(pw, ph, size):
+    left, right = text_image(pw, ph, size), text_image(pw, ph, size)
+    spread = np.concatenate([np.asarray(left, np.float32), np.asarray(right, np.float32)], axis=1)
+    xx = np.arange(spread.shape[1])
+    spread *= (1 - 0.45 * np.exp(-((xx - spread.shape[1] / 2) / 40.0) ** 2))[None, :]  # sırt gölgesi
+    return Image.fromarray(np.clip(spread, 0, 255).astype(np.uint8))
+
+
+def _gray_jpeg(pdf, img):
+    b = io.BytesIO()
+    img.save(b, "JPEG", quality=85)
+    st = pikepdf.Stream(pdf, b.getvalue())
+    setd(st, Type=Name.XObject, Subtype=Name.Image, Width=img.width, Height=img.height,
+         ColorSpace=Name.DeviceGray, BitsPerComponent=8, Filter=Name.DCTDecode)
+    return pdf.make_indirect(st)
+
+
+def make_telefon(path):
+    """CamScanner + iLovePDF: yatay çift sayfa dikey A4'ün ortasında (sayfanın ~%55'i), altta küçük
+    "damga" görüntüsü, üstünde başka bir programın görünmez OCR metni (ESKIKATMAN). İki sayfa."""
+    pdf = pikepdf.new()
+    for k in range(2):
+        img = _spread(1240, 1754, 24)
+        mark = Image.new("L", (206, 24), 128)
+        h = 595 * img.height / img.width
+        page = pdf.add_blank_page(page_size=(595, 842))
+        font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+        page.Resources = Dictionary(XObject=Dictionary(X0=_gray_jpeg(pdf, img), X1=_gray_jpeg(pdf, mark)),
+                                    Font=Dictionary(F1=font))
+        y = (842 - h) / 2
+        page.Contents = pdf.make_stream(
+            (f"q 3 Tr q 595 0 0 {h:.2f} 0 {y:.2f} cm /X0 Do Q q 150 0 0 17.5 395 12 cm /X1 Do Q "
+             f"BT /F1 12 Tf 60 {y + h - 60:.2f} Td (ESKIKATMAN bozuk okuma) Tj ET "
+             f"BT /F1 12 Tf 360 {y + h - 60:.2f} Td (ESKIKATMAN ikinci yari) Tj ET Q").encode())
+    pdf.save(path)
+
+
+def make_sekil(path):
+    """Dijital makale sayfası: görünür metin ve sayfa genişliğinde, ortası boş yatay bir şekil
+    (iki sütunlu çizelge). Çift sayfa sanılıp bölünmemeli."""
+    pdf = pikepdf.new()
+    img = _spread(1240, 700, 24)
+    page = pdf.add_blank_page(page_size=(595, 842))
+    font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+    page.Resources = Dictionary(XObject=Dictionary(X0=_gray_jpeg(pdf, img)), Font=Dictionary(F1=font))
+    h = 595 * img.height / img.width
+    page.Contents = pdf.make_stream(
+        f"q 595 0 0 {h:.2f} 0 300 cm /X0 Do Q BT /F1 11 Tf 60 200 Td (Sekil 1: karsilastirma) Tj ET".encode())
     pdf.save(path)
 
 
@@ -411,7 +464,7 @@ def main(out):
                      ("paletli", make_paletli), ("vektor", make_vektor), ("zincir", make_zincir),
                      ("fotograf", make_fotograf), ("grafik", make_grafik), ("profil", make_profil),
                      ("cift", make_cift), ("resimli", make_resimli), ("baskihedef", make_baskihedef),
-                     ("jp2cmyk", make_jp2cmyk)]:
+                     ("jp2cmyk", make_jp2cmyk), ("telefon", make_telefon), ("sekil", make_sekil)]:
         p = os.path.join(out, name + ".pdf")
         fn(p)
         print(f"{name}.pdf  {os.path.getsize(p) / 1024:.0f} KB")

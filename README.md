@@ -47,6 +47,7 @@ küçültmeyi bu uygulamanın motoruyla yapar, uygulama yoksa çalışmaz. Sonra
 - **Seçili öğeler:** Öğelere sağ tıklayın › **Akıllı sıkıştır (PDF Küçült)**. Makale öğesi seçerseniz altındaki PDF ekleri işlenir.
 - **Bütün kütüphane:** Tools › PDF Küçült › *Seçili kütüphanedeki tüm PDF'leri akıllı sıkıştır*. Onay ister; en büyük dosyalardan başlar.
 - **Otomatik:** Tools › PDF Küçült › *Yeni eklenen PDF'leri otomatik akıllı sıkıştır*. "Find Available PDF" veya sürükle-bırak ile gelen her PDF eklendikten birkaç saniye sonra küçültülür. Varsayılan olarak **kapalı**; bu menüden açılır.
+- **Taramaları denetle:** Tools › PDF Küçült › *Çift sayfa ve metinsiz taramaları bul…*. Kütüphanedeki PDF'lerde bölünmemiş çift sayfa taramaları (telefonla/CamScanner ile çekilip dikey sayfaya yerleştirilmiş olanlar dahil) ve metin katmanı olmayan tarama sayfalarını arar. Bulunanlar daha önce küçültülmüş olsalar da *Hepsini düzelt* ile yeniden işlenir: çift sayfalar ikiye bölünür, metin tanıma (OCR) yeniden yapılır. Notlu/vurgulu PDF'ler bölünmez, yalnızca OCR yapılır. Uygulamanın 1.10.0 ya da daha yeni sürümünü gerektirir.
 - **İlerleme:** Sağ alttaki pencerede iki çubuk görünür: bütün işin ilerlemesi ve işlenen dosyanın aşaması (ör. *Metin tanıma (OCR) — sayfa 34/120*), geçen ve tahmini kalan süre, kazanılan yer. **Durdur** düğmesi işlemi o dosyada keser. (Dosya içi aşamalar uygulamanın 1.9.0 ve sonrası sürümleriyle görünür; daha eski uygulamada kayan bir çubuk ve geçen süre gösterilir.)
 - **KB/sayfa sütunu:** Öğe listesinde sütun başlığına sağ tıklayıp *KB/sayfa*'yı açın. Her PDF'in sayfa başına boyutu görünür; 150 KB'ın üstü ⚠ ile işaretlenir ve incelemeye değer (siyah-beyaz taramada normal 15–100 KB, dijital metinde 5–80 KB). Sütuna tıklayarak en şişkin dosyaları üste sıralayabilirsiniz. Sayfa sayısı Zotero'nun tam metin dizininden okunur; dizinlenmemiş PDF'lerde boş kalır.
 
@@ -67,8 +68,11 @@ künye belli olsun. Bunun için:
 - **Taramalar:** Metin ağırlıklı taranmış sayfalar (fotoğraf makinesiyle çekilmiş gri sayfalar dahil)
   300 DPI siyah-beyaz JBIG2'ye çevrilir. Resimli tarama sayfaları da siyah-beyaz olur: yazılar
   keskin, resimler gazete baskısı gibi noktalı. 320 DPI'dan yüksek siyah-beyaz taramalar 300 DPI'ya iner.
-- **Çift sayfa taramalar** (fotokopi, kitap tarayıcısı) kitap sırtından ikiye bölünür, siyah kenar
-  bantları kırpılır; OCR katmanı ve yer imleri korunur. Not/vurgu içeren PDF'lerde sayfalar bölünmez.
+- **Çift sayfa taramalar** (fotokopi, kitap tarayıcısı, telefonla çekilip dikey sayfanın ortasına
+  yerleştirilmiş taramalar) kitap sırtından ikiye bölünür, siyah kenar bantları ve tarayıcı damgaları
+  kırpılır; yer imleri korunur. Bölünen sayfanın eski OCR katmanı silinip yeniden yapılır (öbür yarının
+  görünmez metni kalmasın); OCR kapalıysa böyle sayfalar bölünmez. Not/vurgu içeren PDF'lerde sayfalar
+  bölünmez.
 - **Görseller gri olur:** fotoğraflar en çok 150 DPI / JPEG kalitesi 50; grafikler kayıpsız gri,
   450 DPI üstündekiler 300 DPI'ya iner. Baskı için CMYK görseller (JPEG 2000 dahil) dönüştürülür.
 - **"Yazdır > PDF"** ile metni çizim olarak kaydedilmiş sayfalar siyah-beyaz taramaya çevrilip
@@ -110,6 +114,7 @@ Ayrıca, kayıpsız olarak:
 ```
 
 `--ocr-yok` metin tanımayı, `--bolme-yok` çift sayfa bölmeyi kapatır (sayfa numaraları değişmesin).
+`--tarama-denetle` dosyalara dokunmadan her PDF için tarama, metinsiz ve çift sayfa sayılarını JSON satırı olarak yazar.
 Test ve karşılaştırma için eski seviyeler hâlâ seçilebilir: `-s az|onerilen|asiri|okuma` (varsayılan `okuma`).
 
 ## Kurulum / güncelleme

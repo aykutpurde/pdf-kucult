@@ -50,7 +50,7 @@ from PIL import Image, ImageChops, ImageFilter
 Image.MAX_IMAGE_PIXELS = None
 logging.getLogger("fontTools").setLevel(logging.CRITICAL)
 
-MOTOR_SURUM = "2.0"
+MOTOR_SURUM = "2.1"
 ISARET = "/PDFKucult"  # küçültülmüş PDF'in bilgi sözlüğüne yazılan işaret: "sürüm;seviye;orijinal bayt"
 OUT_SUFFIX = " (küçük)"
 OUT_DIR_SUFFIX = " (küçültülmüş)"
@@ -93,7 +93,8 @@ IS_WIN = sys.platform == "win32"
 
 ASAMALAR = {  # aşama: dosyanın toplam işindeki kaba payı (yüzde, başlangıç–bitiş)
     "hazirlik": (0, 2), "bolme": (2, 5), "tarama": (5, 9), "ocr-hazirlik": (9, 14), "ocr": (14, 60),
-    "font": (60, 68), "gorsel": (68, 84), "kayit": (84, 88), "kontrol": (88, 95), "yeniden": (95, 100)}
+    "font": (60, 68), "gorsel": (68, 84), "kayit": (84, 88), "kontrol": (88, 95), "yeniden": (95, 100),
+    "denetim": (0, 100)}  # --tarama-denetle: dosya dosya
 
 
 class _Ilerleme:
@@ -1297,41 +1298,104 @@ def paper_box(gray):
     return x0 / w, y0 / h, x1 / w, y1 / h
 
 
+_TEXT_SHOW = {"Tj", "TJ", "'", '"'}
+
+
+def _is_ocr_form(x) -> bool:
+    """Form nesnesi yalnızca görünmez metinden (bir OCR katmanı; Tesseract, CamScanner vb.) mi oluşuyor?"""
+    if not (isinstance(x, pikepdf.Stream) and x.get("/Subtype") == Name.Form):
+        return False
+    res = x.get("/Resources")
+    if res is not None and "/XObject" in res:
+        return False
+    try:
+        data = x.read_bytes()
+    except Exception:
+        return False
+    return b"BT" in data and (b"3 Tr" in data or b"7 Tr" in data)
+
+
 def _single_scan_image(page):
-    """Sayfa tek bir tam sayfa tarama görüntüsünden mi oluşuyor? (ad, görüntü, (x, y, gen, yük)) ya da None."""
+    """Sayfanın asıl içeriği tek bir yatay tarama görüntüsü mü? (ad, görüntü, (x, y, gen, yük), ocr) ya da None.
+    ocr: sayfada görünmez metin (bir OCR katmanı) var. Telefon tarayıcıları (CamScanner vb.) yatay çift
+    sayfayı dikey sayfanın ortasına koyup altına küçük bir damga görüntüsü ekleyebilir: sayfanın %5'inden
+    küçük görüntüler sayılmaz, yataylığa görüntünün kendi kutusundan bakılır. Görünür metni olan sayfa
+    tarama değildir (dijital belgedeki geniş bir şekil bölünmesin)."""
     res = _inherited(page.obj, "/Resources")
     if res is None or "/XObject" not in res or int(page.obj.get("/Rotate", 0) or 0) % 360:
         return None
     try:
-        ops = pikepdf.parse_content_stream(page, "q Q cm Do")
+        ops = pikepdf.parse_content_stream(page)
     except Exception:
         return None
-    ctm, stack, found = (1, 0, 0, 1, 0, 0), [], None
+    ctm, tr, stack, images, ocr, forms = (1, 0, 0, 1, 0, 0), 0, [], [], False, False
     for operands, op in ops:
         op = str(op)
         if op == "q":
-            stack.append(ctm)
+            stack.append((ctm, tr))
         elif op == "Q":
-            ctm = stack.pop() if stack else ctm
+            ctm, tr = stack.pop() if stack else (ctm, tr)
         elif op == "cm" and len(operands) == 6:
             ctm = _mul(tuple(float(v) for v in operands), ctm)
+        elif op == "Tr" and operands:
+            tr = int(operands[0])
+        elif op in _TEXT_SHOW:
+            if tr not in (3, 7):
+                return None  # görünür metin
+            ocr = True
         elif op == "Do" and operands:
             name = str(operands[0])
             x = res.XObject.get(name)
             if isinstance(x, pikepdf.Stream) and x.get("/Subtype") == Name.Image:
-                if found is not None:
-                    return None  # birden çok görüntü
-                found = (name, x, ctm)
-    if found is None:
-        return None
-    name, img, (a, b, c, d, e, f) = found
-    if abs(b) > 1e-3 or abs(c) > 1e-3 or a <= 0 or d <= 0 or img.get("/ImageMask", False) or "/SMask" in img:
-        return None
+                images.append((name, x, ctm))
+            elif _is_ocr_form(x):
+                ocr = True
+            else:
+                forms = True
     mb = [float(v) for v in _inherited(page.obj, "/MediaBox")]
     pw, ph = mb[2] - mb[0], mb[3] - mb[1]
-    if a * d < 0.85 * pw * ph or pw < ph * 1.02:  # tam sayfa ve yatay değilse çift sayfa değildir
+    big = [im for im in images if abs(im[2][0] * im[2][3]) >= 0.05 * pw * ph]
+    if len(big) != 1:
+        return None  # görüntü yok ya da birden çok büyük görüntü
+    name, img, (a, b, c, d, e, f) = big[0]
+    if abs(b) > 1e-3 or abs(c) > 1e-3 or a <= 0 or d <= 0 or img.get("/ImageMask", False) or "/SMask" in img:
         return None
-    return name, img, (e, f, a, d)
+    if a < d * 1.02:
+        return None  # yatay değilse çift sayfa değildir
+    full = a * d >= 0.85 * pw * ph
+    # tam sayfa değilse sayfa genişliğinde bir şerit olmalı ve yanında başka çizim bulunmamalı
+    if not full and (a < 0.9 * pw or forms):
+        return None
+    return name, img, (e, f, a, d), ocr
+
+
+def _strip_invisible_text(pdf, page):
+    """Sayfanın görünmez metnini (BT…ET blokları ve OCR form nesneleri) içerikten çıkarır."""
+    res = _inherited(page.obj, "/Resources")
+    out, block, tr, stack = [], None, 0, []
+    for operands, op in pikepdf.parse_content_stream(page):
+        o = str(op)
+        if o == "q":
+            stack.append(tr)
+        elif o == "Q":
+            tr = stack.pop() if stack else tr
+        elif o == "Tr" and operands:
+            tr = int(operands[0])
+        if o == "BT":
+            block, visible = [], False
+        if block is not None:
+            block.append((operands, op))
+            if o in _TEXT_SHOW and tr not in (3, 7):
+                visible = True
+            if o == "ET":
+                if visible:
+                    out.extend(block)
+                block = None
+            continue
+        if o == "Do" and operands and _is_ocr_form(res.XObject.get(str(operands[0]))):
+            continue
+        out.append((operands, op))
+    page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(out))
 
 
 def _crop_image_stream(pdf, pil, box):
@@ -1349,9 +1413,11 @@ def _crop_image_stream(pdf, pil, box):
     return pdf.make_indirect(st)
 
 
-def split_spreads(src, dst) -> int:
+def split_spreads(src, dst, ocr=True) -> int:
     """Çift sayfa taramalarını ikiye böler, siyah kenarları kırpar. Bölünen sayfa sayısını döner
-    (0 ise dst yazılmaz). Açıklama (not/vurgu) içeren sayfalara dokunulmaz."""
+    (0 ise dst yazılmaz). Açıklama (not/vurgu) içeren sayfalara dokunulmaz. Sayfanın eski OCR katmanı
+    silinir (öbür yarının görünmez metni kalmasın; OCR aşaması yeniden yapar); OCR kapalıysa böyle
+    sayfalar bölünmez."""
     count = 0
     with pikepdf.open(src) as pdf:
         if is_signed(pdf):
@@ -1363,7 +1429,10 @@ def split_spreads(src, dst) -> int:
             if info is None:
                 i += 1
                 continue
-            name, img, (ix, iy, iw, ih) = info
+            name, img, (ix, iy, iw, ih), has_ocr = info
+            if has_ocr and not ocr:
+                i += 1
+                continue
             try:
                 pil = PdfImage(img).as_pil_image()
                 if pil.mode not in ("1", "L", "RGB"):
@@ -1378,9 +1447,13 @@ def split_spreads(src, dst) -> int:
             W, H = pil.size
             sx = round(gx * W)
             mb = [float(v) for v in _inherited(page.obj, "/MediaBox")]
+            # yeni sayfalar görüntünün kutusuna göre: dikey sayfadaki şeridin üstü/altı (ve damga) atılır
+            y0, y1 = max(mb[1], iy), min(mb[3], iy + ih)
             xs = ix + iw * sx / W
+            if has_ocr:
+                _strip_invisible_text(pdf, page)
             halves = []
-            for (px0, px1), (mx0, mx1) in (((0, sx), (mb[0], xs)), ((sx, W), (xs, mb[2]))):
+            for (px0, px1), (mx0, mx1) in (((0, sx), (max(mb[0], ix), xs)), ((sx, W), (xs, min(mb[2], ix + iw)))):
                 bx0, by0, bx1, by1 = paper_box(gray.crop((px0, 0, px1, H)))
                 cw = px1 - px0
                 box = (px0 + round(bx0 * cw), round(by0 * H), px0 + round(bx1 * cw), round(by1 * H))
@@ -1404,7 +1477,7 @@ def split_spreads(src, dst) -> int:
                 r.XObject = pikepdf.Dictionary({key: res.XObject[key] for key in res.XObject.keys()})
                 r.XObject[name] = form
                 pobj.Resources = r
-                pobj.MediaBox = pikepdf.Array([mx0, mb[1], mx1, mb[3]])
+                pobj.MediaBox = pikepdf.Array([mx0, y0, mx1, y1])
                 for key in ("/CropBox", "/TrimBox", "/BleedBox", "/ArtBox", "/Thumb"):
                     if key in pobj:
                         del pobj[key]
@@ -1947,7 +2020,7 @@ def compress_file(src, dst, level="onerilen", threads=None, ocr=True, split=True
         if P.split_spreads and split:
             ilerleme("bolme")  # okuma kopyası: çift sayfa taramaları ikiye böl
             try:
-                out["bolunen"] = split_spreads(work, split_tmp)
+                out["bolunen"] = split_spreads(work, split_tmp, ocr)
             except Exception:
                 out["bolunen"] = 0
             if out["bolunen"]:
@@ -2079,6 +2152,8 @@ def main(argv=None):
     ap.add_argument("--isaret-oku", action="store_true", help="girdilerdeki PDF Küçült işaretlerini oku ve çık")
     ap.add_argument("--liste", help="girdileri bu dosyadan (satır satır) oku")
     ap.add_argument("--parmak-izi", action="store_true", help="tekrar tespiti için girdilerin parmak izlerini yaz ve çık")
+    ap.add_argument("--tarama-denetle", action="store_true",
+                    help="girdilerdeki bölünmemiş çift sayfa ve metinsiz taramaları say ve çık")
     a = ap.parse_args(argv)
     if a.liste:
         with open(a.liste, encoding="utf-8") as f:
@@ -2086,6 +2161,22 @@ def main(argv=None):
     _on_term()
     if a.cop_kutusuna:
         return to_trash(a.girdiler)
+    if a.tarama_denetle:
+        out = open(a.sonuc, "w", encoding="utf-8") if a.sonuc else None
+        ilerleme("denetim", 0, len(a.girdiler))
+        # PDFium iş parçacıkları arasında güvenli değil: ayrı süreçler
+        with cf.ProcessPoolExecutor(max(1, min(8, os.cpu_count() or 4)), initializer=_on_term) as ex:
+            for k, r in enumerate(ex.map(scan_report, a.girdiler, chunksize=4), 1):
+                ilerleme("denetim", k, len(a.girdiler))
+                line = json.dumps(r, ensure_ascii=False)
+                if out:
+                    out.write(line + "\n")
+                    out.flush()
+                else:
+                    print(line)
+        if out:
+            out.close()
+        return 0
     if a.parmak_izi:
         # PDFium iş parçacıkları arasında güvenli değil: ayrı süreçler
         out = open(a.sonuc, "w", encoding="utf-8") if a.sonuc else None
@@ -2225,6 +2316,48 @@ def read_mark(path):
                     "orijinal": int(orig) if orig else None}
     except Exception:
         return None
+
+
+def scan_report(path, sample=6):
+    """Taramaları denetle: tarama sayfası (en az %30'u görüntü) sayısı, bunlardan metin katmanı olmayanlar
+    ("metinsiz", OCR aşamasının ölçütü) ve bölünebilecek çift sayfalar. Çift sayfa için görüntünün açılması
+    gerektiğinden taramaların en çok `sample` tanesine bakılır: "cift" bulunanların sayısı, "ornek" bakılan."""
+    out = {"dosya": path, "sayfa": 0, "tarama": 0, "metinsiz": 0, "cift": 0, "ornek": 0}
+    try:
+        import pypdfium2 as pdfium
+        with pikepdf.open(path) as pdf:
+            out["sayfa"] = len(pdf.pages)
+            if is_signed(pdf) or pdf.is_encrypted:
+                out["dokunulmaz"] = True  # sıkıştırma da dokunmaz
+                return out
+            cov = {}
+            find_image_uses(pdf, cov)
+            scans = sorted(p for p, c in cov.items() if c >= 0.3)
+            out["tarama"] = len(scans)
+            doc = pdfium.PdfDocument(path)
+            try:
+                for i in scans:
+                    tp = doc[i].get_textpage()
+                    if len(tp.get_text_bounded().strip()) < 20:
+                        out["metinsiz"] += 1
+                    tp.close()
+            finally:
+                doc.close()
+            step = max(1, len(scans) / sample)
+            for i in sorted({scans[int(k * step)] for k in range(min(sample, len(scans)))}):
+                page = pdf.pages[i]
+                info = None if page.obj.get("/Annots") else _single_scan_image(page)
+                out["ornek"] += 1
+                if info is None:
+                    continue
+                try:
+                    if find_gutter(PdfImage(info[1]).as_pil_image().convert("L")) is not None:
+                        out["cift"] += 1
+                except Exception:
+                    pass
+    except Exception as e:
+        out["hata"] = f"{type(e).__name__}: {e}"
+    return out
 
 
 def fingerprint(path):

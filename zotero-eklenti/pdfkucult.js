@@ -329,6 +329,11 @@ PDFKucult = {
 					},
 					{
 						menuType: "menuitem",
+						l10nID: "pdfkucult-scans",
+						onCommand: () => this.scanScans(),
+					},
+					{
+						menuType: "menuitem",
 						l10nID: "pdfkucult-summary",
 						onCommand: () => this.showSummary(),
 					},
@@ -452,7 +457,7 @@ PDFKucult = {
 
 	// ------------------------------------------------------------ toplu iş
 
-	runBatch(atts, level, headline) {
+	runBatch(atts, level, headline, { force = false } = {}) {
 		this.cancelled = false;
 		this.running++;
 		let pw = new Zotero.ProgressWindow({ closeOnClick: false });
@@ -506,7 +511,7 @@ PDFKucult = {
 						});
 					};
 					show(null);
-					let r = await this.compressOne(att, level, show);
+					let r = await this.compressOne(att, level, show, force);
 					if (this.cancelled && r.status == "error") {
 						line?.setText(`${title} — durduruldu`);
 						break;
@@ -619,6 +624,7 @@ PDFKucult = {
 					}
 					ui.overall.style.width = pct(overall);
 					ui.stage.textContent = stage;
+					ui.file.parentNode.hidden = file === undefined;  // tek çubuklu kullanım (tarama denetimi)
 					// eski motor aşama bildirmez: o zaman kayan çubuk, çalıştığı belli olsun
 					ui.file.style.animation = file == null ? "pdfkucult-kayan 1.4s linear infinite" : "none";
 					ui.file.style.marginLeft = "0";
@@ -736,7 +742,7 @@ PDFKucult = {
 
 	// ------------------------------------------------------------ tek dosya
 
-	async compressOne(att, level, onProgress = null) {
+	async compressOne(att, level, onProgress = null, force = false) {
 		let title = this.titleOf(att);
 		try {
 			if (!Zotero.Libraries.get(att.libraryID).filesEditable) {
@@ -753,7 +759,7 @@ PDFKucult = {
 			let before = await IOUtils.stat(path);
 			let registry = await this.loadRegistry();
 			let rec = registry[att.libraryKey];
-			if (rec && rec.size == before.size && this.RANK[rec.level] >= this.RANK[level]) {
+			if (!force && rec && rec.size == before.size && this.RANK[rec.level] >= this.RANK[level]) {
 				return { status: "skip", message: "daha önce küçültülmüş" };
 			}
 
@@ -767,9 +773,11 @@ PDFKucult = {
 				let r = await this.runMotor(level, path, out, split, onProgress);
 				let ocrPages = r.ocr || 0;
 				let gain = r.once - r.sonra;
-				let worthIt = ocrPages > 0 || gain >= Math.max(10 * 1024, r.once * 0.02);
+				let worthIt = ocrPages > 0 || r.bolunen > 0 || gain >= Math.max(10 * 1024, r.once * 0.02);
+				// metinsiz sayfalar OCR'dan geçti mi: tarama denetimi bunları yeniden önermesin
+				let ocrTried = this.ocrOn() || undefined;
 				if (r.durum != "tamam" || !worthIt) {
-					registry[att.libraryKey] = { size: before.size, level };
+					registry[att.libraryKey] = { size: before.size, level, ocrDenendi: ocrTried };
 					await this.saveRegistry(registry);
 					let message = r.durum == "tamam" || r.durum == "zaten-optimum" ? "zaten küçük" : (r.mesaj || r.durum);
 					await this.log(`${title}: ${message}`);
@@ -804,7 +812,7 @@ PDFKucult = {
 				let where = await this.moveToTrash(backup);
 				backup = null;
 				registry[att.libraryKey] = { size: data.byteLength, level, original: before.size,
-					tarih: new Date().toISOString().slice(0, 10), ocr: ocrPages };
+					tarih: new Date().toISOString().slice(0, 10), ocr: ocrPages, ocrDenendi: ocrTried };
 				await this.saveRegistry(registry);
 				let ocrNote = ocrPages > 0 ? `; ${ocrPages} sayfaya OCR metni eklendi` : "";
 				await this.log(`${title}: ${this.human(before.size)} → ${this.human(data.byteLength)} (${level})${ocrNote}; orijinal → ${where}`);
@@ -896,9 +904,32 @@ PDFKucult = {
 
 	async runMotor(level, src, out, split = true, onProgress = null) {
 		let resultFile = out + ".json";
-		// motor aşamasını buraya yazar (1.9.0'dan eski motorlar yazmaz: o zaman yalnızca geçen süre görünür)
-		let progFile = out + ".ilerleme.json";
 		await IOUtils.remove(resultFile, { ignoreAbsent: true });
+		try {
+			let { exitCode, stderr } = await this.execWithProgress(
+				["--json", "--sessiz", "--sonuc", resultFile, "-s", level, ...(this.ocrOn() ? [] : ["--ocr-yok"]),
+					...(split ? [] : ["--bolme-yok"]), "-o", out, src],
+				out + ".ilerleme.json", onProgress);
+			if (this.cancelled) {
+				throw new Error("durduruldu");
+			}
+			let text = (await IOUtils.exists(resultFile)) ? await IOUtils.readUTF8(resultFile) : "";
+			let last = text.trim().split("\n").pop();
+			try {
+				return JSON.parse(last);
+			}
+			catch (e) {
+				throw new Error(`motor çıkış kodu ${exitCode}: ${stderr.trim().split("\n").pop() || "sonuç yok"}`);
+			}
+		}
+		finally {
+			await IOUtils.remove(resultFile, { ignoreAbsent: true });
+		}
+	},
+
+	/** Motoru çalıştırırken ilerleme dosyasını yarım saniyede bir okuyup onProgress'e verir (dosya yoksa son
+	 *  bilinen değer, hiç yoksa null). 1.9.0'dan eski motorlar bu dosyayı yazmaz: o zaman yalnızca geçen süre görünür. */
+	async execWithProgress(args, progFile, onProgress) {
 		await IOUtils.remove(progFile, { ignoreAbsent: true });
 		let polling = !!onProgress;
 		let poll = (async () => {
@@ -916,26 +947,11 @@ PDFKucult = {
 			}
 		})();
 		try {
-			let { exitCode, stderr } = await this.exec(
-				["--json", "--sessiz", "--sonuc", resultFile, "-s", level, ...(this.ocrOn() ? [] : ["--ocr-yok"]),
-					...(split ? [] : ["--bolme-yok"]), "-o", out, src],
-				{ track: true, env: { PDFKUCULT_ILERLEME: progFile } });
-			if (this.cancelled) {
-				throw new Error("durduruldu");
-			}
-			let text = (await IOUtils.exists(resultFile)) ? await IOUtils.readUTF8(resultFile) : "";
-			let last = text.trim().split("\n").pop();
-			try {
-				return JSON.parse(last);
-			}
-			catch (e) {
-				throw new Error(`motor çıkış kodu ${exitCode}: ${stderr.trim().split("\n").pop() || "sonuç yok"}`);
-			}
+			return await this.exec(args, { track: true, env: { PDFKUCULT_ILERLEME: progFile } });
 		}
 		finally {
 			polling = false;
 			await poll;
-			await IOUtils.remove(resultFile, { ignoreAbsent: true });
 			await IOUtils.remove(progFile, { ignoreAbsent: true });
 		}
 	},
@@ -1116,6 +1132,162 @@ PDFKucult = {
 			line.setError();
 			line.setText("Tarama başarısız: " + (e.message || e));
 			pw.startCloseTimer(8000);
+		}
+	},
+
+	// ------------------------------------------------------------ tarama denetimi
+
+	/** Bölünmemiş çift sayfa taramaları (telefon/CamScanner taramaları dahil) ve metin katmanı olmayan
+	 *  taramaları bulur; daha önce küçültülmüş olsalar da yeniden işletir. */
+	async scanScans() {
+		let win = Zotero.getMainWindow();
+		let libraryID = win?.ZoteroPane?.getSelectedLibraryID() || Zotero.Libraries.userLibraryID;
+		let library = Zotero.Libraries.get(libraryID);
+		if (!(await this.engine())) {
+			this.notify("PDF Küçült uygulaması bulunamadı. Önce PDF Küçült uygulamasını kurun.");
+			return;
+		}
+		let pw = new Zotero.ProgressWindow({ closeOnClick: false });
+		pw.changeHeadline(`PDF Küçült — “${library.name}” taramaları denetleniyor`);
+		pw.show();
+		let line = new pw.ItemProgress("attachmentPDF", "PDF'ler listeleniyor…");
+		let panel = this.progressPanel(pw);
+		let t0 = Date.now();
+		let atts = [], results = new Map(), exitCode = 0, stderr = "";
+		try {
+			let items = await Zotero.Items.getAll(libraryID, false, false);
+			for (let att of items) {
+				if (!att.deleted && att.isPDFAttachment() && att.isFileAttachment()) {
+					let path = await att.getFilePathAsync();
+					if (path && await IOUtils.exists(path)) {
+						atts.push({ att, path, size: (await IOUtils.stat(path)).size });
+					}
+				}
+			}
+			if (!atts.length) {
+				line.setText("Bu kütüphanede diskte duran PDF bulunamadı.");
+				pw.startCloseTimer(5000);
+				return;
+			}
+			line.setText(`${atts.length} PDF inceleniyor…`);
+			let tmpDir = PathUtils.join(PathUtils.tempDir, "pdfkucult");
+			await IOUtils.makeDirectory(tmpDir, { ignoreExisting: true });
+			let list = PathUtils.join(tmpDir, "denetim-liste.txt");
+			let out = PathUtils.join(tmpDir, "denetim-sonuc.jsonl");
+			await IOUtils.writeUTF8(list, atts.map(a => a.path).join("\n"));
+			await IOUtils.remove(out, { ignoreAbsent: true });
+			// motor aynı anda tek iş yapsın: sürmekte olan bir sıkıştırma varsa onun bitmesi beklenir
+			await this.enqueue(async () => {
+				this.cancelled = false;
+				this.running++;
+				try {
+					({ exitCode, stderr } = await this.execWithProgress(
+						["--tarama-denetle", "--liste", list, "--sonuc", out], out + ".ilerleme.json", (p) => {
+							panel.update({
+								overall: p ? p.oran : 0,
+								stage: p ? `${Math.min(p.i + 1, p.n)}/${p.n} PDF inceleniyor` : "Başlıyor…",
+								meta: `geçen ${this.duration(Date.now() - t0)}`,
+							});
+						}));
+					if (await IOUtils.exists(out)) {
+						for (let ln of (await IOUtils.readUTF8(out)).split("\n")) {
+							try {
+								let r = JSON.parse(ln);
+								results.set(r.dosya, r);
+							}
+							catch (e) {}
+						}
+					}
+				}
+				finally {
+					this.running--;
+					await IOUtils.remove(out, { ignoreAbsent: true });
+					await IOUtils.remove(list, { ignoreAbsent: true });
+				}
+			});
+		}
+		catch (e) {
+			Zotero.logError(e);
+			line.setError();
+			line.setText("Denetim başarısız: " + (e.message || e));
+			pw.startCloseTimer(8000);
+			return;
+		}
+		if (this.cancelled) {
+			this.cancelled = false;
+			line.setText("Denetim durduruldu");
+			panel.finish(0, `Süre ${this.duration(Date.now() - t0)}`, false);
+			pw.startCloseTimer(5000);
+			return;
+		}
+		if (!results.size) {
+			// 1.10.0'dan eski uygulamalar bu komutu tanımaz
+			line.setError();
+			line.setText(/tarama-denetle/.test(stderr)
+				? "Bu denetim için PDF Küçült uygulamasının 1.10.0 ya da daha yeni sürümü gerekiyor."
+				: `Denetim başarısız (motor çıkış kodu ${exitCode}): ${stderr.trim().split("\n").pop() || "sonuç yok"}`);
+			panel.finish(0, "", false);
+			pw.startCloseTimer(10000);
+			return;
+		}
+
+		let registry = await this.loadRegistry();
+		let ocr = this.ocrOn();
+		let scans = 0, todo = [], spreads = 0, textless = 0, annotated = 0;
+		for (let a of atts) {
+			let r = results.get(a.path);
+			if (!r || !r.tarama || r.dokunulmaz) {
+				continue;
+			}
+			scans++;
+			let notlu = (a.att.getAnnotations?.() || []).length > 0;  // notlu PDF bölünmez: sayfa numaraları kaymasın
+			let cift = r.cift > 0 && !notlu;
+			// birkaç boş/resimli sayfa OCR'dan sonra da metinsiz kalır: ancak taramaların önemli bir kısmı
+			// metinsizse ve bu dosya (aynı boyutuyla) daha önce OCR açıkken işlenmediyse önerilir
+			let rec = registry[a.att.libraryKey];
+			let metinsiz = ocr && r.metinsiz >= Math.max(1, 0.3 * r.tarama)
+				&& !(rec && rec.size == a.size && rec.ocrDenendi);
+			if (r.cift > 0 && notlu) {
+				annotated++;
+			}
+			if (cift || metinsiz) {
+				spreads += cift ? 1 : 0;
+				textless += metinsiz ? 1 : 0;
+				todo.push(a);
+			}
+		}
+		line.setProgress(100);
+		line.setText(`${atts.length} PDF incelendi, ${scans} tanesi tarama`);
+		panel.finish(1, `Süre ${this.duration(Date.now() - t0)}`, true);
+		pw.startCloseTimer(2000);
+
+		if (!todo.length) {
+			this.notify(`“${library.name}”: bölünmemiş çift sayfa ya da metinsiz tarama bulunamadı ✓`
+				+ (annotated ? `\n(${annotated} notlu PDF'te çift sayfa var; notlar kaymasın diye bölünmez.)` : "")
+				+ (ocr ? "" : "\nMetin tanıma (OCR) kapalı olduğu için metinsiz taramalara bakılmadı."));
+			return;
+		}
+		let total = todo.reduce((s, a) => s + a.size, 0);
+		let ps = Services.prompt;
+		let flags = ps.BUTTON_POS_0 * ps.BUTTON_TITLE_IS_STRING + ps.BUTTON_POS_1 * ps.BUTTON_TITLE_IS_STRING
+			+ ps.BUTTON_POS_2 * ps.BUTTON_TITLE_IS_STRING + ps.BUTTON_POS_0_DEFAULT;
+		let choice = ps.confirmEx(win, "PDF Küçült — tarama denetimi",
+			`“${library.name}” kütüphanesinde ${atts.length} PDF incelendi, ${scans} tanesi tarama. `
+			+ `Düzeltilebilecek ${todo.length} PDF (toplam ${this.human(total)}):\n\n`
+			+ (spreads ? `•  ${spreads} PDF'te bölünmemiş çift sayfa (telefon/CamScanner taramaları dahil)\n` : "")
+			+ (textless ? `•  ${textless} PDF'te metin katmanı olmayan tarama sayfaları\n` : "")
+			+ (annotated ? `\n${annotated} notlu/vurgulu PDF'te de çift sayfa var; notlar kaymasın diye bölünmez.\n` : "")
+			+ (ocr ? "" : "\nMetin tanıma (OCR) kapalı olduğu için metinsiz taramalara bakılmadı.\n")
+			+ "\n“Hepsini düzelt” bu PDF'leri daha önce küçültülmüş olsalar da yeniden işler: çift sayfalar "
+			+ "ikiye bölünür, metin tanıma (OCR) yeniden yapılır. Orijinaller Çöp Kutusu'na taşınır.",
+			flags, "Hepsini düzelt", "Kapat", "Zotero'da göster", null, {});
+		if (choice == 0) {
+			todo.sort((a, b) => b.size - a.size);
+			this.runBatch(todo.map(a => a.att), this.LEVEL, `Tarama düzeltme — ${todo.length} PDF`, { force: true });
+		}
+		else if (choice == 2) {
+			let ids = [...new Set(todo.map(a => a.att.parentItemID || a.att.id))];
+			await win.ZoteroPane.selectItems(ids, { inLibraryRoot: true });
 		}
 	},
 
