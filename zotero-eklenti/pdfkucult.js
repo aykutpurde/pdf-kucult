@@ -777,8 +777,11 @@ PDFKucult = {
 				// metinsiz sayfalar OCR'dan geçti mi: tarama denetimi bunları yeniden önermesin
 				let ocrTried = this.ocrOn() || undefined;
 				if (r.durum != "tamam" || !worthIt) {
-					registry[att.libraryKey] = { size: before.size, level, ocrDenendi: ocrTried };
-					await this.saveRegistry(registry);
+					// motor hata verdiyse kaydetme: dosya "zaten küçük" görünmesin, sonraki denemede yeniden işlensin
+					if (r.durum != "hata") {
+						registry[att.libraryKey] = { size: before.size, level, ocrDenendi: ocrTried };
+						await this.saveRegistry(registry);
+					}
 					let message = r.durum == "tamam" || r.durum == "zaten-optimum" ? "zaten küçük" : (r.mesaj || r.durum);
 					await this.log(`${title}: ${message}`);
 					return { status: r.durum == "hata" ? "error" : "skip", message };
@@ -876,7 +879,8 @@ PDFKucult = {
 		let proc = await Subprocess.call({
 			command: eng.command,
 			arguments: [...eng.prefix, ...args],
-			environment: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", ...env },
+			// Windows'ta PATH'e dokunulmaz (Unix yolları sistemin PATH'ini ezerdi)
+			environment: { ...(Zotero.isWin ? {} : { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" }), ...env },
 			environmentAppend: true,
 			stderr: "pipe",
 		});
